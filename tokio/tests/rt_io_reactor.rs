@@ -632,7 +632,12 @@ fn a_task_spawned_from_outside_unparks_a_worker() {
 fn workers_and_shutdown_are_announced() {
     let (runtime, reactor) = multi_thread(3);
     runtime.block_on(echo(2, 2));
-    assert_eq!(reactor.counts.started.load(SeqCst), 3);
+    // The worker threads start on their own time, not before `build` returns.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reactor.counts.started.load(SeqCst) < 3 {
+        assert!(Instant::now() < deadline, "the workers did not all start");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(reactor.counts.stopped.load(SeqCst), 0);
     assert_eq!(reactor.counts.shutdowns.load(SeqCst), 0);
 
