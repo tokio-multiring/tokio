@@ -698,10 +698,23 @@ impl Context {
             // Run maintenance, if needed
             core = self.maintenance(core);
 
-            // Compute the tick remainder once per iteration so both the
-            // periodic worker-local priority check and `next_task`'s global
-            // queue check share a single division.
+            // Compute the tick remainder once per iteration so the periodic
+            // reactor poll, worker-local priority check, and `next_task`'s
+            // global queue check share a single division.
             let tick_rem = core.tick % core.global_queue_interval;
+
+            // Give an external per-worker reactor a chance to reap ready
+            // completions on the self-tuned global-queue cadence between
+            // full maintenance ticks.
+            #[cfg(all(tokio_unstable, feature = "io-reactor", unix))]
+            if tick_rem == 0 && core.tick % self.worker.handle.shared.config.event_interval != 0 {
+                if let Some(reactor) = self.worker.handle.driver.reactor() {
+                    core = match self.run_reactor_poll_completions(core, &**reactor) {
+                        ControlFlow::Continue(core) => core,
+                        ControlFlow::Break(()) => return,
+                    };
+                }
+            }
 
             // Periodically prioritize worker-local tasks, mirroring how
             // `next_task` periodically prioritizes the inject queue. By
@@ -871,6 +884,22 @@ impl Context {
         *self.core.borrow_mut() = Some(core);
 
         reactor.before_steal(self.worker.index);
+
+        match self.core.borrow_mut().take() {
+            Some(core) => ControlFlow::Continue(core),
+            None => ControlFlow::Break(()),
+        }
+    }
+
+    #[cfg(all(tokio_unstable, feature = "io-reactor", unix))]
+    fn run_reactor_poll_completions(
+        &self,
+        core: Box<Core>,
+        reactor: &dyn crate::runtime::io::reactor::Reactor,
+    ) -> ControlFlow<(), Box<Core>> {
+        *self.core.borrow_mut() = Some(core);
+
+        reactor.poll_completions(self.worker.index);
 
         match self.core.borrow_mut().take() {
             Some(core) => ControlFlow::Continue(core),
