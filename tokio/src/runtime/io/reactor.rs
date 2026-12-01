@@ -357,7 +357,7 @@ pub(crate) fn park(
     let drove = reactor.park(worker, mode, &timers);
     #[cfg(feature = "time")]
     if let Some(time) = traditional_timer(driver) {
-        time.parker_process(driver.clock());
+        time.parker_process(driver.clock(), matches!(mode, ParkMode::Poll));
     }
     drove
 }

@@ -116,6 +116,14 @@ enum Inner {
         #[cfg(all(tokio_unstable, feature = "io-reactor", unix))]
         next_wake_atomic: AtomicU64,
 
+        /// True while a worker on an external reactor runtime is advancing the
+        /// timer wheel in [`Handle::parker_process`]. Lets concurrent busy
+        /// workers on `ParkMode::Poll` skip piling onto `state` while another
+        /// worker is already firing due timers (including across the 32-waker
+        /// lock drops), mirroring `TryLock<Driver>` on stock runtimes.
+        #[cfg(all(tokio_unstable, feature = "io-reactor", unix))]
+        processing: AtomicBool,
+
         // When `true`, a call to `park_timeout` should immediately return and time
         // should not advance. One reason for this to be `true` is if the task
         // passed to `Runtime::block_on` called `task::yield_now()`.
@@ -172,6 +180,8 @@ impl Driver {
                 is_shutdown: AtomicBool::new(false),
                 #[cfg(all(tokio_unstable, feature = "io-reactor", unix))]
                 next_wake_atomic: AtomicU64::new(NO_TIMER),
+                #[cfg(all(tokio_unstable, feature = "io-reactor", unix))]
+                processing: AtomicBool::new(false),
 
                 #[cfg(feature = "test-util")]
                 did_wake: AtomicBool::new(false),
@@ -318,8 +328,21 @@ impl Handle {
     /// Advances the timer wheel after an external reactor returns from `park`,
     /// skipping the wheel mutex entirely unless the cached earliest deadline
     /// has been reached.
+    ///
+    /// When `try_only` is `true` (a non-blocking `ParkMode::Poll` look on a
+    /// busy worker), skips advancing if another worker is already in
+    /// `process_at_time`, avoiding a thundering herd on the wheel mutex at
+    /// tick boundaries. Blocking `ParkMode::Park` callers (`try_only == false`)
+    /// always proceed so a waking timekeeper never spins.
     #[cfg(all(tokio_unstable, feature = "io-reactor", unix))]
-    pub(crate) fn parker_process(&self, clock: &Clock) {
+    pub(crate) fn parker_process(&self, clock: &Clock, try_only: bool) {
+        struct ProcessingGuard<'a>(&'a AtomicBool);
+        impl Drop for ProcessingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
         let next = self.inner.next_wake_atomic().load(Ordering::Acquire);
         if next == NO_TIMER {
             return;
@@ -328,6 +351,14 @@ impl Handle {
         if now < next {
             return;
         }
+        let processing = self.inner.processing();
+        let acquired = processing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok();
+        if !acquired && try_only {
+            return;
+        }
+        let _guard = acquired.then_some(ProcessingGuard(processing));
         self.process_at_time(now);
     }
 
@@ -558,6 +589,17 @@ impl Inner {
             #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
             Inner::Alternative { .. } => {
                 unreachable!("alternative timer does not use next_wake_atomic")
+            }
+        }
+    }
+
+    #[cfg(all(tokio_unstable, feature = "io-reactor", unix))]
+    fn processing(&self) -> &AtomicBool {
+        match self {
+            Inner::Traditional { processing, .. } => processing,
+            #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
+            Inner::Alternative { .. } => {
+                unreachable!("alternative timer does not use processing")
             }
         }
     }
