@@ -60,6 +60,7 @@ struct Counts {
     waited: AtomicUsize,
     timer_unparks: AtomicUsize,
     before_steal: AtomicUsize,
+    poll_completions: AtomicUsize,
     started: AtomicUsize,
     stopped: AtomicUsize,
     shutdowns: AtomicUsize,
@@ -80,6 +81,7 @@ struct EpollReactor {
     next_key: AtomicU64,
     allow_block_in_place: AtomicBool,
     before_steal_waker: Mutex<Option<Waker>>,
+    poll_completions_waker: Mutex<Option<Waker>>,
     counts: Counts,
 }
 
@@ -115,6 +117,7 @@ impl EpollReactor {
             next_key: AtomicU64::new(0),
             allow_block_in_place: AtomicBool::new(true),
             before_steal_waker: Mutex::new(None),
+            poll_completions_waker: Mutex::new(None),
             counts: Counts::default(),
         };
         reactor.watch(&reactor.wake, libc::EPOLLIN as u32, WAKE)?;
@@ -313,6 +316,13 @@ impl Reactor for EpollReactor {
     fn before_steal(&self, _worker: usize) {
         self.counts.before_steal.fetch_add(1, SeqCst);
         if let Some(waker) = self.before_steal_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    fn poll_completions(&self, _worker: usize) {
+        self.counts.poll_completions.fetch_add(1, SeqCst);
+        if let Some(waker) = self.poll_completions_waker.lock().unwrap().take() {
             waker.wake();
         }
     }
@@ -728,6 +738,59 @@ fn before_steal_hook_wakes_local_work() {
         done.await.unwrap();
     });
     assert_ne!(reactor.counts.before_steal.load(SeqCst), 0);
+}
+
+#[test]
+fn poll_completions_hook_runs_on_busy_worker() {
+    let slot = Arc::new(Mutex::new(None));
+    let capture = slot.clone();
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .event_interval(1000)
+        .global_queue_interval(4)
+        .enable_time()
+        .io_reactor(move |workers| {
+            let reactor = Arc::new(EpollReactor::new(workers)?);
+            *capture.lock().unwrap() = Some(reactor.clone());
+            Ok(reactor as Arc<dyn Reactor>)
+        })
+        .build()
+        .unwrap();
+    let reactor = slot.lock().unwrap().take().unwrap();
+
+    runtime.block_on(async {
+        let reactor_for_task = reactor.clone();
+        let woken = tokio::spawn(async move {
+            let mut armed = false;
+            std::future::poll_fn(|cx| {
+                if armed {
+                    std::task::Poll::Ready(())
+                } else {
+                    armed = true;
+                    *reactor_for_task.poll_completions_waker.lock().unwrap() =
+                        Some(cx.waker().clone());
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        });
+
+        // Keep the single worker busy with fewer ticks than `event_interval`
+        // (1000), so `poll_completions` must fire on the `global_queue_interval`
+        // cadence and wake `woken` without waiting for maintenance or stealing.
+        let busy = tokio::spawn(async {
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+        });
+
+        busy.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), woken)
+            .await
+            .expect("poll_completions did not wake local task")
+            .unwrap();
+    });
+    assert_ne!(reactor.counts.poll_completions.load(SeqCst), 0);
 }
 
 /// `tokio::fs` must work cleanly on an external reactor runtime even when

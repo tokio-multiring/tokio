@@ -627,6 +627,21 @@ impl Context {
             // Run maintenance, if needed
             core = self.maintenance(core);
 
+            // Give an external per-worker reactor a chance to reap ready
+            // completions on the self-tuned global-queue cadence between
+            // full maintenance ticks.
+            #[cfg(all(tokio_unstable, feature = "io-reactor", unix))]
+            if let Some(reactor) = self.worker.handle.driver.reactor() {
+                if core.tick % core.global_queue_interval == 0
+                    && core.tick % self.worker.handle.shared.config.event_interval != 0
+                {
+                    core = match self.run_reactor_poll_completions(core, &**reactor) {
+                        ControlFlow::Continue(core) => core,
+                        ControlFlow::Break(()) => return,
+                    };
+                }
+            }
+
             // First, check work available to the current worker.
             if let Some(task) = core.next_task(&self.worker) {
                 core = match self.run_task(task, core) {
@@ -706,6 +721,22 @@ impl Context {
         *self.core.borrow_mut() = Some(core);
 
         reactor.before_steal(self.worker.index);
+
+        match self.core.borrow_mut().take() {
+            Some(core) => ControlFlow::Continue(core),
+            None => ControlFlow::Break(()),
+        }
+    }
+
+    #[cfg(all(tokio_unstable, feature = "io-reactor", unix))]
+    fn run_reactor_poll_completions(
+        &self,
+        core: Box<Core>,
+        reactor: &dyn crate::runtime::io::reactor::Reactor,
+    ) -> ControlFlow<(), Box<Core>> {
+        *self.core.borrow_mut() = Some(core);
+
+        reactor.poll_completions(self.worker.index);
 
         match self.core.borrow_mut().take() {
             Some(core) => ControlFlow::Continue(core),

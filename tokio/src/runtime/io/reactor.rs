@@ -211,6 +211,25 @@ pub trait Reactor: Send + Sync + fmt::Debug + 'static {
         let _ = worker;
     }
 
+    /// Optional hook called on a busy multi-threaded worker between periodic
+    /// maintenance ticks (`ParkMode::Poll`), on the scheduler's self-tuned
+    /// global-queue cadence.
+    ///
+    /// On a shared-driver runtime, `event_interval` polls one driver across
+    /// all workers; on a per-worker reactor, each worker's resources wait for
+    /// that worker alone. When tasks are slow enough that `event_interval`
+    /// ticks take much longer than the global-queue target, this hook lets a
+    /// per-worker reactor check for ready completions without running full
+    /// maintenance or blocking on timers.
+    ///
+    /// Runs inside the Tokio runtime context with the worker's core available,
+    /// so tasks woken here are scheduled onto this worker's local queue.
+    ///
+    /// Defaults to a no-op.
+    fn poll_completions(&self, worker: usize) {
+        let _ = worker;
+    }
+
     /// Called on a thread that is about to run `worker`, before any task runs
     /// there: when the runtime starts, and again each time [`block_in_place`]
     /// moves the worker to a new thread. Not called on a `current_thread`
