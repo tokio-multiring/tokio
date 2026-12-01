@@ -275,3 +275,65 @@ fn instant_to_tick_max() {
 
     assert!(handle.time_source.instant_to_tick(long_future) <= MAX_SAFE_MILLIS_DURATION);
 }
+
+/// Another thread may advance the wheel while `process_at_time` has dropped
+/// the lock to wake a full batch of wakers (workers of a runtime parked on a
+/// reactor each advance it on the way out of a park). The waker here stands
+/// in for that thread: it advances the wheel one tick further from inside the
+/// batch wake.
+#[test]
+#[cfg(not(loom))]
+fn wheel_advanced_during_batch_wake() {
+    use std::task::{Wake, Waker};
+
+    struct AdvanceWheel {
+        handle: crate::runtime::Handle,
+        to: u64,
+        ran: AtomicBool,
+    }
+
+    impl Wake for AdvanceWheel {
+        fn wake(self: Arc<Self>) {
+            if !self.ran.swap(true, Ordering::SeqCst) {
+                self.handle
+                    .inner
+                    .driver()
+                    .time()
+                    .process_at_time(self.to);
+            }
+        }
+    }
+
+    const DEADLINE: u64 = 10;
+    // More timers than one batch of wakers holds, so a batch is woken with
+    // the lock dropped while the wheel still has work.
+    const TIMERS: usize = 40;
+
+    let rt = rt(true);
+    let handle = rt.handle();
+
+    let advance = Arc::new(AdvanceWheel {
+        handle: handle.clone(),
+        to: DEADLINE + 1,
+        ran: AtomicBool::new(false),
+    });
+    let waker = Waker::from(advance.clone());
+    let mut context = Context::from_waker(&waker);
+
+    let mut entries = vec![];
+    for _ in 0..TIMERS {
+        let mut entry = Box::pin(TimerEntry::new(handle.inner.clone()));
+        entry
+            .as_mut()
+            .init(handle.inner.driver().now() + DEADLINE);
+        assert!(entry.as_mut().poll_elapsed(&mut context).is_pending());
+        entries.push(entry);
+    }
+
+    handle.inner.driver().time().process_at_time(DEADLINE);
+
+    assert!(advance.ran.load(Ordering::SeqCst));
+    for entry in entries.iter_mut() {
+        assert!(entry.as_mut().poll_elapsed(&mut context).is_ready());
+    }
+}

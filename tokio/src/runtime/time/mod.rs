@@ -370,6 +370,13 @@ impl Handle {
                     waker_list.wake_all();
 
                     lock = self.inner.lock();
+
+                    // Workers of a runtime parked on a reactor each advance
+                    // the wheel, so another one may have moved it past `now`
+                    // while the lock was dropped.
+                    if now < lock.wheel.elapsed() {
+                        now = lock.wheel.elapsed();
+                    }
                 }
             }
         }
